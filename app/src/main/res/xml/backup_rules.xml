@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Reglas de Auto Backup (API <= 30; en API 31+ manda data_extraction_rules.xml).
+
+    Android respalda TODAS las SharedPreferences por defecto. En esta app varias
+    guardan la sesión de DramaLive, el código FG, credenciales Xtream y URLs de
+    streams ya resueltas: mandarlas a la copia en la nube del usuario es filtrar
+    credenciales a un servicio externo y, además, restaurarlas en otro dispositivo
+    deja una sesión caducada que la app cree válida. Se excluyen explícitamente.
+
+    Se conservan a propósito canales_ui.xml (favoritos), pelis_ui.xml,
+    AppIntroPrefs.xml y AppConfig.xml: son preferencias de UI sin secretos.
+-->
+<full-backup-content>
+    <exclude domain="sharedpref" path="fuente_canales.xml" />
+    <exclude domain="sharedpref" path="drama_seed.xml" />
+    <exclude domain="sharedpref" path="api_drama.xml" />
+    <exclude domain="sharedpref" path="drama_local_cache_v1.xml" />
+    <exclude domain="sharedpref" path="servidores_canal_v2.xml" />
+</full-backup-content>

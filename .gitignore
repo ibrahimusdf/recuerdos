@@ -1,0 +1,33 @@
+# ─── Archivos propios de la máquina / del sandbox ───────────────────────────
+local.properties                 # ruta del Android SDK (NO versionar)
+*.iml
+.idea/
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# ─── Artefactos generados ───────────────────────────────────────────────────
+*.apk
+*.aab
+*.class
+*.log
+e2e-canal.ts
+e2e-frame.png
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+node_modules/
+dist/
+
+# ─── Descargas y trabajo temporal del agente (no son código del proyecto) ──
+google_drive/
+.cache/
+*.zip
+
+# ─── Sistemas operativos ───────────────────────────────────────────────────
+.DS_Store
+Thumbs.db

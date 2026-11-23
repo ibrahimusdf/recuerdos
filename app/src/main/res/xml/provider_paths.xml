@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Superficie del FileProvider reducida al mínimo que la app usa de verdad:
+
+      · cache-path       -> Main.compartirDiagnostico() escribe
+                            getCacheDir()/diagnostico-carga.txt y lo comparte.
+      · public-downloads -> Main.ejecutarInstalador() abre el APK descargado por
+                            DownloadManager en DIRECTORY_DOWNLOADS.
+
+    Antes había además <external-path path=".">, <external-files-path>,
+    <external-cache-path> y <external-media-path>, todos con path="." — eso
+    exponía la RAÍZ completa del almacenamiento externo a cualquier app que
+    recibiera un URI con FLAG_GRANT_READ_URI_PERMISSION. También había dos
+    elementos con el mismo name="external_files" (ambigüedad al resolver).
+
+    Si en el futuro se comparte un fichero de otro directorio, añadir SOLO ese
+    directorio, nunca path="." sobre external-path.
+-->
+<paths>
+    <cache-path name="diagnostico" path="." />
+    <public-downloads name="downloads" path="." />
+</paths>

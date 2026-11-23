@@ -1,0 +1,40 @@
+name: Verificación offline
+
+# Batería que NO necesita Android SDK ni repositorios Maven: se ejecuta en cada
+# push con Python 3.11 + Node 22, igual que en el sandbox donde se midió.
+# Los 714 tests JUnit de app/src/test siguen requiriendo
+# `./gradlew :app:testDebugUnitTest` en una máquina con JDK 17 + Android SDK 36.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Integridad del código (14 comprobaciones)
+        run: python3 tools/verificar_offline.py
+
+      - name: Suite Python del repo (contratos + AES + repros Node)
+        run: python3 -m unittest discover -s tests_python -v
+
+      - name: Autotests de las herramientas
+        run: |
+          python3 tools/dramalink.py verificar
+          python3 tools/drama-live.py verificar
+          python3 tools/drama-extraer.py verificar
+
+      - name: E2E offline del pipeline Drama (fixture TS sintético)
+        run: python3 tools/drama-e2e.py --out "${RUNNER_TEMP}/e2e"
