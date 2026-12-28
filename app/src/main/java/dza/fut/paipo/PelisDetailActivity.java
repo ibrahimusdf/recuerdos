@@ -333,7 +333,7 @@ public class PelisDetailActivity extends AppCompatActivity {
         executorService.execute(() -> {
             PelisStreamResolver.StreamResult sr = null;
             try {
-                sr = resolverConLimite(url, 25_000);
+                sr = resolverConLimite(url, 35_000);
             } catch (Throwable t) {
                 Log.w(TAG, "Falló " + nombre + ": " + t.getMessage());
             }
@@ -389,9 +389,13 @@ public class PelisDetailActivity extends AppCompatActivity {
     /**
      * Ningún servidor puede colgarse más de <code>millis</code> ms.
      *
-     * Se hacen DOS intentos: estos servidores devuelven errores puntuales
-     * (rate-limit, TLS) y sin reintento se acabaría cayendo al servidor en
-     * inglés por un fallo que no es real.
+     * Se hacen DOS intentos ante errores puntuales (rate-limit, TLS), pero
+     * NO ante un timeout: el límite que se pasa (35 s) ya es mayor que el
+     * máximo interno de PelisStreamResolver (WebView 28 s + invokeAny 31 s),
+     * así que si salta es porque el servidor no respondió en todo ese tiempo
+     * y reintentar solo duplicaba la espera (25 s × 2, cuando la estrategia
+     * WebView ni siquiera podía llegar a sus 28 s) y lanzaba una segunda
+     * resolución en paralelo sobre la primera.
      */
     private PelisStreamResolver.StreamResult resolverConLimite(final String url, long millis)
             throws Exception {
@@ -401,10 +405,15 @@ public class PelisDetailActivity extends AppCompatActivity {
             try {
                 Future<PelisStreamResolver.StreamResult> f = tmp.submit(() -> resolverServidorUrl(url));
                 return f.get(millis, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.TimeoutException te) {
+                Log.w(TAG, "Servidor sin respuesta en " + millis + " ms; sin reintento");
+                throw te;
             } catch (Exception e) {
                 ultima = e;
                 Log.w(TAG, "Intento " + intento + " falló (" + e.getMessage() + "); reintentando…");
-                try { Thread.sleep(700); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                if (intento < 2) {
+                    try { Thread.sleep(700); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                }
             } finally {
                 tmp.shutdownNow();
             }
@@ -428,7 +437,7 @@ public class PelisDetailActivity extends AppCompatActivity {
         executorService.execute(() -> {
             PelisStreamResolver.StreamResult sr = null;
             try {
-                sr = resolverConLimite(url, 25_000);
+                sr = resolverConLimite(url, 35_000);
             } catch (Throwable t) {
                 Log.e(TAG, "El resolver lanzó excepción: " + t.getMessage(), t);
             }

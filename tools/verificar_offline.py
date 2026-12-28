@@ -361,6 +361,9 @@ def check_gradle() -> None:
 def check_invariantes() -> None:
     player = leer(JAVA + '/dza/fut/paipo/PlayerActivity.java')
     fusion = leer(JAVA + '/dza/fut/paipo/FusionRejilla.java')
+    stream = leer(JAVA + '/dza/fut/paipo/StreamResolver.java')
+    pelis = leer(JAVA + '/dza/fut/paipo/PelisStreamResolver.java')
+    detalle = leer(JAVA + '/dza/fut/paipo/PelisDetailActivity.java')
     comprobaciones = [
         ('sin salto a hermanas', 'PERMITIR_HERMANAS = false' in player),
         ('la rejilla fusiona sin perder la semilla', 'sinPerderNinguno' in fusion
@@ -368,6 +371,15 @@ def check_invariantes() -> None:
         ('la cura headless se lanza desde DramaFondo',
          'DramaFondo.abrirCaptadorHeadless(this)' in player),
         ('el captador visible no se repone', 'abrirCaptadorVisiblePara(' not in player),
+        # Arreglo del resolver de películas (2026-11-23): el filtro de falsos
+        # tiene que ser por segmento delimitado, no "contiene ad/ima/geo".
+        ('filtro de falsos delimitado en StreamResolver',
+         '(?:^|[/._])(check|ping|validate|geo|ad|ads|ima' in stream),
+        ('deepExtract desescapa \\/ y desempaqueta',
+         'replace("\\\\/", "/")' in pelis and 'JsUnpacker.unpack(packed)' in pelis),
+        ('limite de la ficha coherente (35 s, sin reintento tras timeout)',
+         'resolverConLimite(url, 35_000)' in detalle
+         and 'TimeoutException te' in detalle and '25_000' not in detalle),
     ]
     mal = [n for n, ok in comprobaciones if not ok]
     registrar('invariantes_v73915', not mal,

@@ -46,10 +46,13 @@ public final class VimeusResolver {
     private static final String UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+    // Sin exigir orden de atributos ni comillas dobles: el player cambia el
+    // HTML y el patrón exacto dejaba el resolver sin bloque de datos.
     private static final Pattern BLOQUE_DATOS =
-            Pattern.compile("<script type=\"text/json\" id=\"data\">(.*?)</script>", Pattern.DOTALL);
+            Pattern.compile("<script[^>]*id=[\"']data[\"'][^>]*>(.*?)</script>",
+                    Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
     private static final Pattern FILE_EN_COMILLAS =
-            Pattern.compile("file\\s*:\\s*\"([^\"]+\\.m3u8[^\"]*)\"");
+            Pattern.compile("file\\s*:\\s*[\"']([^\"']+\\.m3u8[^\"']*)[\"']");
     private static final Pattern M3U8_SUELTO =
             Pattern.compile("(https?://[^\\s\"'<>\\\\]+\\.m3u8[^\\s\"'<>\\\\]*)");
 

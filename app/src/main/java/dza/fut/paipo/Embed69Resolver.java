@@ -77,7 +77,7 @@ public final class Embed69Resolver {
     // "sin reto PoW en la página": el reto que buscábamos vive en la página
     // que está detrás de Anubis).
     private static final Pattern P_ANUBIS =
-            Pattern.compile("id=\"anubis_challenge\"[^>]*>(.*?)</script>",
+            Pattern.compile("<script[^>]*id=\\\"anubis_challenge\\\"[^>]*>(.*?)</script>",
                     Pattern.DOTALL);
     private static final Pattern P_LINK_CH =
             Pattern.compile("LINK_CHALLENGE\\s*=\\s*[\"']([^\"']+)[\"']");
@@ -120,9 +120,13 @@ public final class Embed69Resolver {
      * que hace falta.</p>
      */
     private static final class CookieJarEnMemoria implements CookieJar {
+        // HashMap + ArrayList sin sincronizar: el resolver se llama desde
+        // varios hilos a la vez (red de pre-resolución + intento/reintento),
+        // y guardar/cargar a la vez podía corrupto el mapa o lanzar
+        // ConcurrentModificationException a mitad de una película.
         private final Map<HttpUrl, List<Cookie>> almacen = new HashMap<>();
 
-        @Override public void saveFromResponse(HttpUrl url, List<Cookie> cookies) {
+        @Override public synchronized void saveFromResponse(HttpUrl url, List<Cookie> cookies) {
             if (cookies == null || cookies.isEmpty()) return;
             List<Cookie> previas = almacen.get(url);
             if (previas == null) {
@@ -145,7 +149,7 @@ public final class Embed69Resolver {
             }
         }
 
-        @Override public List<Cookie> loadForRequest(HttpUrl url) {
+        @Override public synchronized List<Cookie> loadForRequest(HttpUrl url) {
             List<Cookie> fuera = new ArrayList<>();
             for (Map.Entry<HttpUrl, List<Cookie>> e : almacen.entrySet()) {
                 for (Cookie c : e.getValue()) {
@@ -318,8 +322,9 @@ public final class Embed69Resolver {
 
         // La base sale de la propia URL para que el mismo código sirva contra
         // embed69 y contra el servidor local de las pruebas.
-        String base = urlOriginal.substring(0,
-                urlOriginal.indexOf('/', urlOriginal.indexOf("://") + 3));
+        int finHost = urlOriginal.indexOf('/', urlOriginal.indexOf("://") + 3);
+        String base = finHost > 0 ? urlOriginal.substring(0, finHost)
+                : urlOriginal.replaceAll("[?#].*$", "");
         String pase = base + "/.within.website/x/cmd/anubis/api/pass-challenge"
                 + "?id=" + urlenc(id)
                 + "&response=" + hash
@@ -379,6 +384,15 @@ public final class Embed69Resolver {
         return java.net.URLEncoder.encode(s, "UTF-8");
     }
 
+    /** Recorta cierres que el regex se puede llevar puestos al final de la URL
+     *  dentro del JS desempaquetado: `…m3u8)` o `…m3u8``, ` …m3u8;`. */
+    static String limpiarCierreUrl(String u) {
+        if (u == null) return null;
+        int fin = u.length();
+        while (fin > 0 && ")`],;".indexOf(u.charAt(fin - 1)) >= 0) fin--;
+        return u.substring(0, fin);
+    }
+
     /** Descifra el embed y saca el master.m3u8 validándolo. */
     private static String m3u8DelEmbed(String embedUrl) throws Exception {
         String html = get(embedUrl, "https://embed69.org/");
@@ -388,12 +402,12 @@ public final class Embed69Resolver {
             String js = packed == null ? null : JsUnpacker.unpack(packed);
             if (js != null) {
                 Matcher m = M3U8.matcher(js);
-                if (m.find()) m3u8 = m.group();
+                if (m.find()) m3u8 = limpiarCierreUrl(m.group());
             }
         }
         if (m3u8 == null) {
-            Matcher m = M3U8.matcher(html);
-            if (m.find()) m3u8 = m.group();
+            Matcher m = M3U8.matcher(html.replace("\\/", "/"));
+            if (m.find()) m3u8 = limpiarCierreUrl(m.group());
         }
         if (m3u8 == null) throw new Exception("sin m3u8 en el embed");
 
@@ -404,18 +418,28 @@ public final class Embed69Resolver {
         return m3u8;
     }
 
-    /** AES-CBC, IV = 16 primeros bytes del binario descodificado en base64. */
-    private static String descifrar(String base64, byte[] aesKey) throws Exception {
+    /** AES-CBC, IV = 16 primeros bytes del binario descodificado en base64.
+     *  Package-private para probarlo en JVM (el test replicaba esta lógica a
+     *  mano: si el original cambiaba, el test seguía verde mintiendo). */
+    static String descifrar(String base64, byte[] aesKey) throws Exception {
         // java.util.Base64 y no android.util.Base64: funciona igual en el
         // móvil (minSdk 30, API 26+) y en la JVM, así el resolver se puede
         // probar fuera del emulador.
-        byte[] raw = Base64.getDecoder().decode(base64);
+        String normal = base64 == null ? "" : base64.replaceAll("\\s", "")
+                .replace('-', '+').replace('_', '/');
+        while (normal.length() % 4 != 0) normal += "=";
+        byte[] raw = Base64.getDecoder().decode(normal);
         if (raw.length <= 16) return null;
         Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
         c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(aesKey, 0, 32, "AES"),
                 new IvParameterSpec(raw, 0, 16));
         byte[] claro = c.doFinal(raw, 16, raw.length - 16);
-        return new String(claro, StandardCharsets.UTF_8).trim();
+        String texto = new String(claro, StandardCharsets.UTF_8);
+        // Basura inicial (p. ej. '`' o espacios) hacía fallar startsWith("http")
+        // aunque el enlace descifrado fuera bueno: se recorta hasta el http.
+        int http = texto.indexOf("http");
+        if (http > 0) texto = texto.substring(http);
+        return texto.replace("`", "").trim();
     }
 
     /** Extrae el array JSON <code>dataLink = [ ... ]</code> respetando anidamientos. */
@@ -477,10 +501,14 @@ public final class Embed69Resolver {
         return 2;
     }
 
-    private static String origen(String url) {
+    /** Package-private para probarlo. Conserva el puerto (antes se perdía). */
+    static String origen(String url) {
         try {
             java.net.URL u = new java.net.URL(url);
-            return u.getProtocol() + "://" + u.getHost() + "/";
+            String host = u.getHost();
+            if (host != null && host.contains(":")) host = "[" + host + "]";
+            int puerto = u.getPort();
+            return u.getProtocol() + "://" + host + (puerto > 0 ? ":" + puerto : "") + "/";
         } catch (Exception e) {
             return "https://embed69.org/";
         }

@@ -79,6 +79,7 @@ import java.util.Map;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
@@ -4651,54 +4652,67 @@ public class PlayerActivity extends AppCompatActivity {
      * así que antes el reproductor caía al modo WebView aunque sí había stream.
      */
     private StreamResolver.StreamResult resolverInteligente(String url) throws Exception {
+        return resolverSegunUrl(PlayerActivity.this, url, this::log);
+    }
+
+    /**
+     * El mismo despacho, pero sin instancia: lo usan tanto el reproductor
+     * (con su log en pantalla) como el pre-calentamiento en segundo plano.
+     * Antes `resolverYGuardar` llamaba SOLO a StreamResolver, así que para
+     * embeds embed69/vimeus/vsembed el pre-warm siempre fallaba (y gastaba
+     * WebViews) y al abrir había que resolver de cero igualmente.
+     */
+    static StreamResolver.StreamResult resolverSegunUrl(Context cx, String url,
+                                                        Consumer<String> registro) throws Exception {
+        Consumer<String> log = registro != null ? registro : (m) -> Log.d(TAG, m);
         // vimeus = el servidor LATINO (audio en español): resolver nativo, sin WebView.
         if (url != null && VimeusResolver.isVimeus(url)) {
-            log("Usando VimeusResolver (Latino)...");
+            log.accept("Usando VimeusResolver (Latino)...");
             try {
                 PelisStreamResolver.StreamResult pr =
-                        VimeusResolver.resolve(PlayerActivity.this, url);
+                        VimeusResolver.resolve(cx, url);
                 if (pr != null && pr.m3u8Url != null && !pr.m3u8Url.isEmpty()) {
-                    log("✅ VimeusResolver devolvió master HLS en español");
+                    log.accept("✅ VimeusResolver devolvió master HLS en español");
                     return new StreamResolver.StreamResult(pr.m3u8Url, pr.cookies,
                             pr.referer, pr.origin, pr.headers);
                 }
             } catch (Throwable t) {
-                log("⚠️ VimeusResolver falló: " + t.getMessage());
+                log.accept("⚠️ VimeusResolver falló: " + t.getMessage());
             }
         }
         // embed69 = copias LAT/ESP con PoW+AES: resolver nativo, sin WebView.
         if (url != null && Embed69Resolver.isEmbed69(url)) {
-            log("Usando Embed69Resolver (LAT/ESP)...");
+            log.accept("Usando Embed69Resolver (LAT/ESP)...");
             try {
                 PelisStreamResolver.StreamResult pr =
-                        Embed69Resolver.resolve(PlayerActivity.this, url);
+                        Embed69Resolver.resolve(cx, url);
                 if (pr != null && pr.m3u8Url != null && !pr.m3u8Url.isEmpty()) {
-                    log("✅ Embed69Resolver devolvió master HLS");
+                    log.accept("✅ Embed69Resolver devolvió master HLS");
                     return new StreamResolver.StreamResult(pr.m3u8Url, pr.cookies,
                             pr.referer, pr.origin, pr.headers);
                 }
             } catch (Throwable t) {
-                log("⚠️ Embed69Resolver falló: " + t.getMessage());
+                log.accept("⚠️ Embed69Resolver falló: " + t.getMessage());
             }
         }
         if (url != null && (url.contains("vsembed") || url.contains("ds_lang=es")
                 || url.contains("cloudorchestranova"))) {
-            log("Usando PelisStreamResolver (vsembed WASM+Token)...");
+            log.accept("Usando PelisStreamResolver (vsembed WASM+Token)...");
             try {
                 PelisStreamResolver.StreamResult pr =
-                        PelisStreamResolver.resolveSynchronously(PlayerActivity.this, url);
+                        PelisStreamResolver.resolveSynchronously(cx, url);
                 if (pr != null && pr.m3u8Url != null && !pr.m3u8Url.isEmpty()) {
-                    log("✅ PelisStreamResolver devolvió master HLS");
+                    log.accept("✅ PelisStreamResolver devolvió master HLS");
                     return new StreamResolver.StreamResult(pr.m3u8Url, pr.cookies,
                             pr.referer, pr.origin, pr.headers);
                 }
             } catch (Throwable t) {
-                log("⚠️ PelisStreamResolver falló: " + t.getMessage());
+                log.accept("⚠️ PelisStreamResolver falló: " + t.getMessage());
             }
-            log("⚠️ Sin stream por el camino rápido, probando resolver genérico...");
+            log.accept("⚠️ Sin stream por el camino rápido, probando resolver genérico...");
         }
-        log("Resolviendo stream con StreamResolver (WebView)...");
-        return StreamResolver.resolveSynchronously(PlayerActivity.this, url);
+        log.accept("Resolviendo stream con StreamResolver (WebView)...");
+        return StreamResolver.resolveSynchronously(cx, url);
     }
 
     // ---------- v3.2.67: overlays estilo dzasports (cabecera + zapeo) ----------
@@ -5295,7 +5309,11 @@ public class PlayerActivity extends AppCompatActivity {
 
     private static void resolverYGuardar(android.content.Context cx, String url) {
         try {
-            StreamResolver.StreamResult r = StreamResolver.resolveSynchronously(cx, url);
+            // El MISMO despacho que al reproducir (antes solo StreamResolver:
+            // embed69/vimeus/vsembed nunca se precalentaban y se pagaba la
+            // resolución entera al abrir el reproductor).
+            StreamResolver.StreamResult r = resolverSegunUrl(cx, url,
+                    (m) -> Log.d(TAG, "[pre-resolve] " + m));
             if (r != null && r.m3u8Url != null && !r.m3u8Url.isEmpty()) {
                 ResolucionCache.put(url, new ResolucionCache.Entrada(
                         r.m3u8Url, r.cookies, r.referer, r.origin, r.headers));

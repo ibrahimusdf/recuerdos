@@ -4,7 +4,6 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Base64;
 import android.util.Log;
 import android.webkit.CookieManager;
 import android.webkit.SslErrorHandler;
@@ -16,7 +15,6 @@ import android.webkit.WebViewClient;
 import android.net.http.SslError;
 
 import java.io.ByteArrayInputStream;
-import java.io.IOException;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -91,8 +89,14 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
         else new Handler(Looper.getMainLooper()).post(accion);
     }
 
+    // OJO (arreglo resolver de películas): el patrón NO puede ser un simple
+    // "contiene": con `.*(ad|ima|geo).*` cualquier URL legítima que contenga
+    // esas letras se marcaba falsa — "adaptive/index.m3u8" (ad en adaptive),
+    // un token hex con "...deadbeef..." (ad), etc. — y el stream se rechazaba
+    // para siempre. Es el patrón delimitado que ya usaba PelisStreamResolver:
+    // la palabra falsa tiene que ir como segmento (entre /, . o _) o al final.
     private static final Pattern FAKE_M3U8 = Pattern.compile(
-            ".*(check|ping|validate|geo|ad|ads|ima|vast|preroll|tracking|beacon|monitor|heartbeat|blank|empty).*",
+            ".*(?:^|[/._])(check|ping|validate|geo|ad|ads|ima|vast|preroll|tracking|beacon|monitor|heartbeat|blank|empty)(?:[/._]|$).*",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern M3U8_URL = Pattern.compile(
             "(https?://[^\\s\"'<>]+\\.m3u8[^\\s\"'<>]*)", Pattern.CASE_INSENSITIVE);
@@ -606,19 +610,26 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
                     .url(url)
                     .addHeader("User-Agent", DESKTOP_USER_AGENT)
                     .addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .addHeader("Referer", getBaseUrl(url))
                     .build();
 
             try (Response response = httpClient.newCall(request).execute()) {
                 if (!response.isSuccessful() || response.body() == null) return null;
-                String html = response.body().string();
+                // JSON/JS escapados ("https:\/\/cdn\/master.m3u8") y &amp; de HTML:
+                // sin normalizar, el regex de .m3u8 no los ve.
+                String html = limpiarHtml(response.body().string());
 
-                Matcher m = M3U8_URL.matcher(html);
-                if (m.find()) return m.group(1);
+                String directo = primerM3u8Real(html);
+                if (directo != null) return directo;
 
                 Matcher iframeMatcher = IFRAME_SRC.matcher(html);
                 if (iframeMatcher.find()) {
-                    String iframeUrl = iframeMatcher.group(1);
-                    if (iframeUrl != null && !iframeUrl.isEmpty()) {
+                    // Antes: .url(iframeUrl) a pelo. Si el src era relativo
+                    // ("/embed/x" o "//host/x") OkHttp lanzaba
+                    // IllegalArgumentException —que NO es IOException— y la
+                    // estrategia entera reventaba en vez de devolver null.
+                    String iframeUrl = completarUrl(iframeMatcher.group(1), url);
+                    if (iframeUrl != null && iframeUrl.startsWith("http")) {
                         Request iframeReq = new Request.Builder()
                                 .url(iframeUrl)
                                 .addHeader("User-Agent", DESKTOP_USER_AGENT)
@@ -626,16 +637,33 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
                                 .build();
                         try (Response iframeRes = httpClient.newCall(iframeReq).execute()) {
                             if (iframeRes.isSuccessful() && iframeRes.body() != null) {
-                                String iframeHtml = iframeRes.body().string();
-                                Matcher m2 = M3U8_URL.matcher(iframeHtml);
-                                if (m2.find()) return m2.group(1);
+                                String iframeHtml = limpiarHtml(iframeRes.body().string());
+                                String enIframe = primerM3u8Real(iframeHtml);
+                                if (enIframe != null) return enIframe;
                             }
                         }
                     }
                 }
             }
-        } catch (IOException e) {
+        } catch (Exception e) {
             Log.d(TAG, "OkHttp falló (esperado): " + e.getMessage());
+        }
+        return null;
+    }
+
+    /** HTML listo para buscar URLs: desescapa `\/` (JSON) y `&amp;` (HTML). */
+    static String limpiarHtml(String html) {
+        if (html == null) return null;
+        return html.replace("\\/", "/").replace("&amp;", "&");
+    }
+
+    /** Primer .m3u8 que no sea un falso (anuncio/preroll/…). */
+    static String primerM3u8Real(String texto) {
+        if (texto == null) return null;
+        Matcher m = M3U8_URL.matcher(texto);
+        while (m.find()) {
+            String cand = m.group(1);
+            if (cand != null && isRealStream(cand)) return cand.replace("&amp;", "&");
         }
         return null;
     }
@@ -811,10 +839,13 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
     private static String decodificarBase64(String txt) {
         try {
             if (txt == null || txt.length() < 24) return null;
-            if (!txt.matches("^[A-Za-z0-9+/=]+$")) return null;
-            String padded = txt;
-            while (padded.length() % 4 != 0) padded += "=";
-            return new String(Base64.decode(padded, Base64.DEFAULT), "UTF-8");
+            // base64url (-_) también vale: varios envoltorios lo usan en la query.
+            if (!txt.matches("^[A-Za-z0-9+/=_\\-]+$")) return null;
+            String normal = txt.replace('-', '+').replace('_', '/');
+            while (normal.length() % 4 != 0) normal += "=";
+            // java.util.Base64 (API 26+, minSdk es 30) y no android.util: así
+            // esto se puede probar en la JVM sin el stub de Android.
+            return new String(java.util.Base64.getDecoder().decode(normal), "UTF-8");
         } catch (Throwable t) {
             return null;
         }
@@ -829,11 +860,16 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
         if (s.startsWith("//")) return "https:" + s;
         if (s.startsWith("/") && base != null && base.startsWith("http")) {
             try {
-                URL b = new URL(base);
-                return b.getProtocol() + "://" + b.getHost() + s;
+                return new URL(new URL(base), s).toString();
             } catch (Throwable t) {
                 return null;
             }
+        }
+        // Relativa pura ("embed/player.php?id=1"): se resuelve contra la base
+        // con URL(URL, relativa), que también conserva el puerto.
+        if (base != null && base.startsWith("http") && !s.isEmpty()) {
+            try { return new URL(new URL(base), s).toString(); }
+            catch (Throwable t) { return s; }
         }
         return s;
     }
@@ -975,20 +1011,20 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
         retryHandler.postDelayed(retryRunnable, 2500);
     }
 
-    private static String extractRealUrl(String url) {
+    /** Package-private para probarlo en JVM. */
+    static String extractRealUrl(String url) {
         if (url == null || !url.contains("?r=")) return url;
         String raw = url.substring(url.indexOf("?r=") + 3).trim();
         if (raw.startsWith("http")) return raw;
-        if (raw.matches("^[A-Za-z0-9+/=]+$")) {
-            String padded = raw;
-            while (padded.length() % 4 != 0) padded += "=";
-            try {
-                byte[] decoded = Base64.decode(padded, Base64.DEFAULT);
-                String dec = new String(decoded, "UTF-8");
-                if (dec.startsWith("http")) return dec;
-            } catch (Exception e) {
-                Log.e(TAG, "Error decodificando Base64: " + e.getMessage());
-            }
+        // ?r=<base64>&src=home : el &param EXTERNO rompía el charset y se
+        // devolvía el envoltorio sin resolver. Se prueba también el prefijo
+        // anterior al primer '&' (si el base64 es el valor entero).
+        String[] candidatos = raw.contains("&")
+                ? new String[]{raw, raw.substring(0, raw.indexOf('&'))}
+                : new String[]{raw};
+        for (String cand : candidatos) {
+            String dec = decodificarBase64(cand);
+            if (dec != null && dec.startsWith("http")) return dec;
         }
         return url;
     }
@@ -1026,8 +1062,17 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
     }
 
     private static String getBaseUrl(String url) {
-        try { URL u = new URL(url); return u.getProtocol() + "://" + u.getHost() + "/"; }
+        try { URL u = new URL(url); return origenConPuerto(u) + "/"; }
         catch (Exception e) { return url; }
+    }
+
+    /** protocol://host[:puerto] conservando el puerto (antes se perdía: un
+     *  Referer/Origin hacia http://127.0.0.1:4000 salía sin el :4000). */
+    static String origenConPuerto(URL u) {
+        String host = u.getHost();
+        if (host != null && host.contains(":")) host = "[" + host + "]";
+        int puerto = u.getPort();
+        return u.getProtocol() + "://" + host + (puerto > 0 ? ":" + puerto : "");
     }
 
     /**
@@ -1082,7 +1127,9 @@ private static final long WEBVIEW_TIMEOUT_MS = 20_000;
         return esHlsPorContenido(url, headers);
     }
 
-    private static boolean isRealStream(String url) {
-        return !FAKE_M3U8.matcher(url).matches();
+    /** Package-private para probarlo en JVM (antes era private y el filtro de
+     *  falsos no se podía testear sin red). */
+    static boolean isRealStream(String url) {
+        return url != null && !FAKE_M3U8.matcher(url).matches();
     }
 }

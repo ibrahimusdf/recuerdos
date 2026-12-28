@@ -164,7 +164,21 @@ public final class JsUnpacker {
                 i++;
                 while (i < src.length()) {
                     char d = src.charAt(i);
-                    if (d == '\\' && i + 1 < src.length()) { sb.append(src.charAt(i + 1)); i += 2; continue; }
+                    if (d == '\\' && i + 1 < src.length()) {
+                        char e = src.charAt(i + 1);
+                        // \uXXXX (p. ej. https:\u002F\u002Fcdn…) y \n/\r/\t
+                        // como en JS: antes se quedaban literales ("u002F", "n")
+                        // y cualquier URL escapada así salía rota.
+                        if (e == 'u' && i + 5 < src.length()
+                                && isHex4(src, i + 2)) {
+                            sb.append((char) Integer.parseInt(src.substring(i + 2, i + 6), 16));
+                            i += 6;
+                        } else if (e == 'n') { sb.append('\n'); i += 2; }
+                        else if (e == 'r') { sb.append('\r'); i += 2; }
+                        else if (e == 't') { sb.append('\t'); i += 2; }
+                        else { sb.append(e); i += 2; }
+                        continue;
+                    }
                     if (d == q) { i++; break; }
                     sb.append(d);
                     i++;
@@ -215,6 +229,17 @@ public final class JsUnpacker {
             out.set(3, splitEscaped((String) out.get(3), "|"));
         }
         return out.toArray();
+    }
+
+    private static boolean isHex4(String s, int off) {
+        if (off + 4 > s.length()) return false;
+        for (int k = 0; k < 4; k++) {
+            char c = s.charAt(off + k);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
     }
 
     private static String[] splitEscaped(String value, String sep) {

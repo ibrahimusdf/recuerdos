@@ -47,7 +47,15 @@ public class M3u8PelisResolver {
         public Map<String, String> headers = null;
 
         public boolean esValido() {
-            return m3u8Url != null && !m3u8Url.isEmpty() && m3u8Url.endsWith(".m3u8");
+            if (m3u8Url == null || m3u8Url.isEmpty()) return false;
+            // Antes: endsWith(".m3u8") rechazaba los master firmados con token
+            // ("master.m3u8?token=…") y las mayúsculas. Vale si el path (sin
+            // query) termina en .m3u8, o si trae embed de respaldo.
+            String limpio = m3u8Url.trim().toLowerCase(java.util.Locale.US);
+            int q = limpio.indexOf('?');
+            String path = q >= 0 ? limpio.substring(0, q) : limpio;
+            return path.endsWith(".m3u8")
+                    || (embedUrl != null && !embedUrl.isEmpty());
         }
     }
 

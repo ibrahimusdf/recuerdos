@@ -15,9 +15,11 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.net.http.SslError;
 
 import java.io.IOException;
 import java.net.URL;
@@ -288,12 +290,13 @@ public class PelisStreamResolver {
         if (m.find()) return m.group(1).replace("\\u0026","&").replace("\\/","/");
         return null;
     }
-    private static String resolveUrl(String base, String rel) {
+    /** Package-private para probarlo. URL(URL,rel) resuelve bien "/", "//host"
+     *  (protocolo-relativa: antes salía https://host//host/…) y conserva puerto. */
+    static String resolveUrl(String base, String rel) {
         try {
+            if (rel == null) return null;
             if (rel.startsWith("http")) return rel;
-            URL b = new URL(base);
-            if (rel.startsWith("/")) return b.getProtocol() + "://" + b.getHost() + rel;
-            return new URL(b, rel).toString();
+            return new URL(new URL(base), rel).toString();
         } catch (Exception e) { return rel; }
     }
     private static String httpGet(String urlStr, String referer) throws IOException {
@@ -345,13 +348,13 @@ public class PelisStreamResolver {
         String playerHtml = httpGet(playerUrl, cloudUrl);
         String apiUrl = extractRegex(playerHtml, "\"api\"\\s*:\\s*\"([^\"]+)\"");
         if (apiUrl != null) {
-            apiUrl = apiUrl.replace("\\u0026","&");
+            apiUrl = apiUrl.replace("\\u0026","&").replace("\\/","/");
         } else {
             // SERIES: el CONFIG de TV no trae "api", trae "streamBase" SIN
             // season/episode. Hay que componerlo: streamBase + &season=S&episode=E&stream_urls
             String streamBase = extractRegex(playerHtml, "\"streamBase\"\\s*:\\s*\"([^\"]+)\"");
             if (streamBase == null) throw new IOException("CONFIG sin api ni streamBase");
-            streamBase = streamBase.replace("\\u0026","&");
+            streamBase = streamBase.replace("\\u0026","&").replace("\\/","/");
             if (season == null) season = extractRegex(playerHtml, "\"season\"\\s*:\\s*(\\d+)");
             if (episode == null) episode = extractRegex(playerHtml, "\"episode\"\\s*:\\s*(\\d+)");
             apiUrl = streamBase
@@ -462,7 +465,16 @@ public class PelisStreamResolver {
         for (int i = 0; i < 2; i++) {
             String token;
             try {
-                token = httpGet(tokenUrl, "https://cloudorchestranova.com/").trim().replace("\"", "");
+                String crudo = httpGet(tokenUrl, "https://cloudorchestranova.com/").trim();
+                // generate.php puede responder el JWT a pelo ("eyJ...") o como
+                // JSON ({"token":"eyJ..."}): quitar comillas a JSON dejaba
+                // "{token:eyJ...}" —longitud válida— y se usaba como token.
+                if (crudo.startsWith("{")) {
+                    String delJson = extractJsonString(crudo, "token");
+                    token = delJson != null ? delJson : crudo.replace("\"", "");
+                } else {
+                    token = crudo.replace("\"", "");
+                }
             } catch (IOException e) {
                 String m = e.getMessage() == null ? "" : e.getMessage();
                 if (m.contains("429") && i == 0) {
@@ -505,6 +517,38 @@ public class PelisStreamResolver {
         }
     }
 
+    /**
+     * URLs que devuelve el decrypt WASM (JSON array de strings).
+     *
+     * Antes solo se aceptaban las que contenían "master.m3u8": un espejo que
+     * sirva "/index.m3u8" o sin el nombre master se descartaba, el fallback
+     * por líneas tampoco corría (exigía "master.m3u8" en el texto) y todo el
+     * camino vsembed moría con "WASM decrypt vacío" habiendo URLs válidas.
+     * Ahora vale cualquier http… .m3u8/.mpd real (no falso). Puro, para JVM.
+     */
+    static List<String> extraerUrlsDecrypt(String jsonArray) {
+        List<String> list = new ArrayList<>();
+        if (jsonArray == null) return list;
+        Matcher m = Pattern.compile("\"([^\"]+)\"").matcher(jsonArray);
+        while (m.find()) {
+            String u = m.group(1).replace("\\/", "/").trim();
+            if (u.startsWith("http") && (u.contains(".m3u8") || u.contains(".mpd"))
+                    && !FAKE_M3U8.matcher(u).find() && !list.contains(u)) {
+                list.add(u);
+            }
+        }
+        if (list.isEmpty()) {
+            for (String p : jsonArray.split("\\n")) {
+                String limpio = p.replace("\"", "").replace("[", "").replace("]", "").trim();
+                if (limpio.startsWith("http") && (limpio.contains(".m3u8") || limpio.contains(".mpd"))
+                        && !FAKE_M3U8.matcher(limpio).find() && !list.contains(limpio)) {
+                    list.add(limpio);
+                }
+            }
+        }
+        return list;
+    }
+
     private static List<String> decryptViaWebView(Context context, String encB64, String wasmUrl, String w) throws Exception {
         if (context == null) throw new IOException("Context null para WebView decrypt");
         final CountDownLatch latch = new CountDownLatch(1);
@@ -515,6 +559,10 @@ public class PelisStreamResolver {
             try {
                 @SuppressLint("SetJavaScriptEnabled")
                 WebView webView = new WebView(context);
+                // Apuntado en la lista global: si el usuario cierra el player
+                // a mitad del decrypt, destruirWebViewsActivos() también lo mata
+                // (antes este WebView era invisible para esa limpieza).
+                webViewsActivos.add(webView);
                 WebSettings s = webView.getSettings();
                 s.setJavaScriptEnabled(true);
                 s.setDomStorageEnabled(true);
@@ -527,28 +575,16 @@ public class PelisStreamResolver {
                     @JavascriptInterface
                     public void onDecrypted(String jsonArray) {
                         try {
-                            List<String> list = new ArrayList<>();
-                            Matcher m = Pattern.compile("\"([^\"]+)\"").matcher(jsonArray);
-                            while (m.find()) {
-                                String u = m.group(1).replace("\\/","/");
-                                if (u.startsWith("http") && u.contains("master.m3u8")) list.add(u);
-                            }
-                            if (list.isEmpty() && jsonArray.contains("master.m3u8")) {
-                                for (String p : jsonArray.split("\\n")) {
-                                    p = p.replace("\"","").replace("[","").replace("]","").trim();
-                                    if (p.startsWith("http")) list.add(p);
-                                }
-                            }
-                            out.set(list);
+                            out.set(extraerUrlsDecrypt(jsonArray));
                         } catch (Exception e) { err.set(e.getMessage()); }
                         latch.countDown();
-                        new Handler(Looper.getMainLooper()).post(() -> { try { webView.destroy(); } catch(Exception ignored){} });
+                        new Handler(Looper.getMainLooper()).post(() -> { try { webViewsActivos.remove(webView); webView.destroy(); } catch(Exception ignored){} });
                     }
                     @JavascriptInterface
                     public void onError(String msg) {
                         err.set(msg);
                         latch.countDown();
-                        new Handler(Looper.getMainLooper()).post(() -> { try { webView.destroy(); } catch(Exception ignored){} });
+                        new Handler(Looper.getMainLooper()).post(() -> { try { webViewsActivos.remove(webView); webView.destroy(); } catch(Exception ignored){} });
                     }
                 }, "AndroidBridge");
                 webView.setWebChromeClient(new WebChromeClient() {
@@ -586,7 +622,7 @@ public class PelisStreamResolver {
                         "</script></body></html>";
                 webView.loadDataWithBaseURL("https://cloudorchestranova.com/", html, "text/html", "utf-8", null);
                 new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                    if (latch.getCount() > 0) { err.set("timeout WASM decrypt"); latch.countDown(); try { webView.destroy(); } catch(Exception ignored){} }
+                    if (latch.getCount() > 0) { err.set("timeout WASM decrypt"); latch.countDown(); try { webViewsActivos.remove(webView); webView.destroy(); } catch(Exception ignored){} }
                 }, 15000);
             } catch (Exception e) { err.set(e.getMessage()); latch.countDown(); }
         });
@@ -634,10 +670,33 @@ public class PelisStreamResolver {
 
         Log.d(TAG, "  [L" + depth + "] HTML " + html.length() + " bytes");
 
+        // Los players escriben la config como JSON con escapes
+        // ("https:\/\/cdn\/master.m3u8"): sin normalizar, STREAM_URL/IFRAME_SRC
+        // no ven ninguna URL. Igual que ya hacía StreamResolver.resolverEnCadena.
+        html = html.replace("\\/", "/").replace("&amp;", "&");
+
         String direct = findStream(html);
         if (direct != null) {
             Log.i(TAG, "  [L" + depth + "] stream directo: " + truncate(direct, 140));
             return direct;
+        }
+
+        // Player empaquetado (vidhide/vimeos y compañía): el .m3u8 va dentro
+        // del bloque Dean Edwards. Antes aquí solo se LOGUEABA "packer
+        // detectado" y se rendía, obligando a esperar al WebView (28 s).
+        // JsUnpacker ya se usa en Embed69/Vimeus: aquí faltaba.
+        if (JsUnpacker.isPacked(html)) {
+            String packed = JsUnpacker.extractPackedBlock(html);
+            String js = packed != null ? JsUnpacker.unpack(packed) : null;
+            if (js != null && !js.equals(packed)) {
+                String enPacker = findStream(js);
+                if (enPacker != null) {
+                    Log.i(TAG, "  [L" + depth + "] stream en packer JS: " + truncate(enPacker, 140));
+                    return enPacker;
+                }
+                // Que el resto de la pasada (iframes/src genéricos) también lo vea.
+                html = html + "\n" + js;
+            }
         }
 
         Matcher b64 = M3U8_B64.matcher(html);
@@ -661,11 +720,10 @@ public class PelisStreamResolver {
             if (src.startsWith("//")) src = "https:" + src;
             if (AD_URL.matcher(src).find()) continue;
             if (src.startsWith("http")) candidates.add(src);
-            else if (src.startsWith("/")) {
-                try {
-                    URL base = new URL(norm);
-                    candidates.add(base.getProtocol() + "://" + base.getHost() + src);
-                } catch (Exception ignored) { }
+            else {
+                // "/embed/x", "//host/x" y relativas puras, conservando puerto.
+                String resuelta = resolveUrl(norm, src);
+                if (resuelta != null && resuelta.startsWith("http")) candidates.add(resuelta);
             }
         }
 
@@ -693,7 +751,8 @@ public class PelisStreamResolver {
         return null;
     }
 
-    private static String findStream(String text) {
+    /** Package-private para probarlo en JVM. */
+    static String findStream(String text) {
         if (text == null) return null;
         Matcher m = STREAM_URL.matcher(text);
         while (m.find()) {
@@ -773,6 +832,13 @@ public class PelisStreamResolver {
                                 Log.w(TAG, "[WebView] onReceivedError " + request.getUrl() + " -> " + error.getDescription());
                                 System.out.println("[PELIS-DBG] onReceivedError " + error.getDescription());
                             } catch (Exception ignored) { }
+                        }
+
+                        @Override
+                        public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                            // Igual que StreamResolver: estos embeds traen
+                            // certificados rotos y sin esto el player ni carga.
+                            handler.proceed();
                         }
 
                         @Override
@@ -898,7 +964,14 @@ public class PelisStreamResolver {
         if (m3u8 != null && !m3u8.isEmpty()) {
             Log.i(TAG, "[WebView] RESULTADO: " + m3u8);
             System.out.println("[PELIS-DBG] WebView RESULTADO=" + m3u8);
-            return new StreamResult(m3u8, "", referer, getDefaultHeaders(referer));
+            // Cookies que el WebView haya sacado del CDN: sin ellas el master
+            // puede dar 403 en ExoPlayer aunque aquí se haya visto.
+            String cookies = "";
+            try {
+                String ck = CookieManager.getInstance().getCookie(m3u8);
+                if (ck != null) cookies = ck;
+            } catch (Throwable ignored) { }
+            return new StreamResult(m3u8, cookies, referer, getDefaultHeaders(referer));
         }
         Log.w(TAG, "[WebView] no se encontro stream en el tiempo dado");
         System.out.println("[PELIS-DBG] WebView timeout sin stream");
@@ -911,7 +984,8 @@ public class PelisStreamResolver {
         return u;
     }
 
-    private static boolean looksLikeStream(String u) {
+    /** Package-private para probarlo en JVM. */
+    static boolean looksLikeStream(String u) {
         if (u == null || u.isEmpty()) return false;
         String low = u.toLowerCase(Locale.ROOT);
         if (low.contains(".m3u8") || low.contains(".mpd")) {
@@ -943,6 +1017,9 @@ public class PelisStreamResolver {
         public void foundStream(String url) {
             if (url == null || url.isEmpty()) return;
             if (url.startsWith("blob:")) return;
+            // Sin extensión .m3u8 (manifest por content-type) tampoco vale todo:
+            // un preroll/anuncio detectado por CT se colaba como "el stream".
+            if (FAKE_M3U8.matcher(url).find()) return;
             if (found.compareAndSet(null, url)) {
                 Log.i(TAG, "[WebView][JS] stream (content-type): " + url);
                 System.out.println("[PELIS-DBG] JS found CT " + url);
@@ -989,22 +1066,35 @@ public class PelisStreamResolver {
         return sb.toString();
     }
 
-    private static String extractRealUrl(String url) {
+    /** Package-private para probarlo en JVM. */
+    static String extractRealUrl(String url) {
         if (url == null || !url.contains("?r=")) return url;
         String raw = url.substring(url.indexOf("?r=") + 3).trim();
         if (raw.startsWith("http")) return raw;
-        if (raw.matches("^[A-Za-z0-9+/=]+$")) {
-            String padded = raw;
-            while (padded.length() % 4 != 0) padded += "=";
-            try {
-                byte[] decoded = Base64.decode(padded, Base64.DEFAULT);
-                String dec = new String(decoded, "UTF-8");
-                if (dec.startsWith("http")) return dec;
-            } catch (Exception e) {
-                Log.e(TAG, "Error decodificando Base64: " + e.getMessage());
-            }
+        // ?r=<base64>&src=home : el &param externo rompía el charset y se
+        // devolvía el envoltorio sin resolver. Se prueba el prefijo antes del &.
+        String[] candidatos = raw.contains("&")
+                ? new String[]{raw, raw.substring(0, raw.indexOf('&'))}
+                : new String[]{raw};
+        for (String cand : candidatos) {
+            String dec = decodificarBase64(cand);
+            if (dec != null && dec.startsWith("http")) return dec;
         }
         return url;
+    }
+
+    /** Base64 estándar o url (-_) con padding opcional. java.util (API 26+,
+     *  minSdk 30) en vez de android.util: así se puede probar en la JVM. */
+    static String decodificarBase64(String txt) {
+        try {
+            if (txt == null || txt.length() < 12) return null;
+            if (!txt.matches("^[A-Za-z0-9+/=_\\-]+$")) return null;
+            String normal = txt.replace('-', '+').replace('_', '/');
+            while (normal.length() % 4 != 0) normal += "=";
+            return new String(java.util.Base64.getDecoder().decode(normal), "UTF-8");
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static boolean isRealStream(String url) {
@@ -1023,11 +1113,16 @@ public class PelisStreamResolver {
         return h;
     }
 
-    private static String getBaseUrl(String url) {
+    /** Package-private para probarlo. Conserva el puerto: antes salía
+     *  "http://127.0.0.1" para una URL con :4000 y el Referer moría. */
+    static String getBaseUrl(String url) {
         if (url == null) return "";
         try {
             URL u = new URL(url);
-            return u.getProtocol() + "://" + u.getHost();
+            String host = u.getHost();
+            if (host != null && host.contains(":")) host = "[" + host + "]";
+            int puerto = u.getPort();
+            return u.getProtocol() + "://" + host + (puerto > 0 ? ":" + puerto : "");
         } catch (Exception e) {
             return "";
         }
