@@ -25,6 +25,12 @@ import java.util.Set;
  * de TMDB, igual que en la web. {@code embed69} solo entiende IMDb y con series
  * devuelve «No folders found», así que en episodios solo se ofrece VidSrc.</p>
  *
+ * <p>Estos dos se construyen al instante; los otros dos servidores que el
+ * sitio declara para la película (vimeus Latino y vsembed, en el objeto
+ * «embeds» de PlayPaste) se suman con {@link #fusionar} tras pedirlos en
+ * segundo plano, para enseñar los 4 en el diálogo cuando ninguno resuelve
+ * a stream directo.</p>
+ *
  * <p>Esta clase no usa nada de Android: el parseo es puro, para que
  * {@code PelisServidoresTest} pueda ejecutarlo en la JVM.</p>
  */
@@ -38,6 +44,14 @@ public final class PelisServidores {
     /** Nombre que se muestra de cada servidor, en orden de preferencia. */
     public static final String NOMBRE_EMBED69 = "Español · Embed69";
     public static final String NOMBRE_VIDSRC = "Español · VidSrc";
+    /** Servidores que el sitio declara en el objeto "embeds" (ver
+     *  {@link M3u8PelisResolver#resolverServidores}): con estos dos se
+     *  completa el cuarteto de una película (embed69 + vidsrc + vimeus +
+     *  vsembed). */
+    public static final String NOMBRE_VIMEUS = "Latino · Vimeus";
+    public static final String NOMBRE_VSEMBED_ES = "Español · VsEmbed";
+    public static final String NOMBRE_VSEMBED_EN = "Inglés · VsEmbed";
+    public static final String NOMBRE_PLAYPASTE = "Español · PlayPaste";
 
     /**
      * Lista de servidores de un título, en orden de preferencia.
@@ -138,6 +152,52 @@ public final class PelisServidores {
         String vs = urlVidsrcPelicula(playId);
         if (vs != null) poner(s, NOMBRE_VIDSRC, vs, "Español");
         return s;
+    }
+
+    /**
+     * Fusiona en {@code destino} los embeds que el sitio declara para el
+     * título (PlayPaste {@code details.php}: alt, alt1, alt2, alt3…), sin
+     * duplicar los que ya trae la lista síncrona. Así una película pasa de
+     * los 2 servidores construidos (embed69 + vidsrc) a los 4 que ofrece
+     * el sitio (… + vimeus Latino + vsembed).
+     */
+    public static void fusionar(Servidores destino, Map<String, String> embedsDelSitio) {
+        if (destino == null || embedsDelSitio == null) return;
+        for (Map.Entry<String, String> e : embedsDelSitio.entrySet()) {
+            String url = limpio(e.getValue())
+                    .replace("\\/", "/").replace("&amp;", "&");
+            if (!url.startsWith("http")) continue;
+            String nombre = nombreVisibleDeEmbed(e.getKey(), url);
+            if (destino.opciones.containsKey(nombre)) continue;
+            if (destino.opciones.containsValue(url)) continue;
+            poner(destino, nombre, url, idiomaDeUrl(url));
+        }
+    }
+
+    /** Nombre legible para un embed del sitio, según su host (no según la
+     *  clave alt/alt1, que rota): vimeus es el Latino, embed69 el LAT/ESP… */
+    public static String nombreVisibleDeEmbed(String claveSitio, String url) {
+        String u = url == null ? "" : url.toLowerCase(java.util.Locale.US);
+        if (u.contains("vimeus.com") || u.contains("vimeos.net")) return NOMBRE_VIMEUS;
+        if (u.contains("embed69")) return NOMBRE_EMBED69;
+        if (u.contains("vidsrc")) return NOMBRE_VIDSRC;
+        if (u.contains("vsembed")) {
+            return u.contains("ds_lang=es") ? NOMBRE_VSEMBED_ES : NOMBRE_VSEMBED_EN;
+        }
+        if (u.contains("playpaste")) return NOMBRE_PLAYPASTE;
+        String clave = limpio(claveSitio);
+        return clave.isEmpty() ? "Servidor" : "Servidor " + clave;
+    }
+
+    /** Idioma atribuido a un embed: el que declara su URL; vsembed sin
+     *  ds_lang=es se trata como inglés (criterio ya usado en la ficha:
+     *  prioridad 3, «solo copias en inglés»). */
+    public static String idiomaDeUrl(String url) {
+        String u = url == null ? "" : url.toLowerCase(java.util.Locale.US);
+        if (u.contains("ds_lang=en") || u.contains("ds_lang=eng")) return "Inglés";
+        if (u.contains("ds_lang=es")) return "Español";
+        if (u.contains("vsembed")) return "Inglés";
+        return "Español";
     }
 
     /** Etiqueta legible de cada servidor, para el diálogo de elegir servidor. */

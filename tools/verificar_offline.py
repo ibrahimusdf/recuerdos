@@ -364,6 +364,9 @@ def check_invariantes() -> None:
     stream = leer(JAVA + '/dza/fut/paipo/StreamResolver.java')
     pelis = leer(JAVA + '/dza/fut/paipo/PelisStreamResolver.java')
     detalle = leer(JAVA + '/dza/fut/paipo/PelisDetailActivity.java')
+    pelis_serv = leer(JAVA + '/dza/fut/paipo/PelisServidores.java')
+    m3u8 = leer(JAVA + '/dza/fut/paipo/M3u8PelisResolver.java')
+    manifiesto = leer('app/src/main/AndroidManifest.xml')
     comprobaciones = [
         ('sin salto a hermanas', 'PERMITIR_HERMANAS = false' in player),
         ('la rejilla fusiona sin perder la semilla', 'sinPerderNinguno' in fusion
@@ -380,6 +383,20 @@ def check_invariantes() -> None:
         ('limite de la ficha coherente (35 s, sin reintento tras timeout)',
          'resolverConLimite(url, 35_000)' in detalle
          and 'TimeoutException te' in detalle and '25_000' not in detalle),
+        # 4 servidores y rescate en Brave (2026-12-29): los embeds del sitio
+        # se piden una sola vez al fallar la cadena, se fusionan sin duplicar
+        # y el diálogo los ofrece para la app o para Brave/navegador.
+        ('embeds del sitio enumerados (sin inventar URLs)',
+         'extraerEmbedsDelJson' in m3u8 and 'resolverServidores(String id' in m3u8),
+        ('fusion de los 4 servidores sin duplicar',
+         'void fusionar(Servidores destino' in pelis_serv),
+        ('la ficha consulta al sitio y ofrece Brave',
+         'M3u8PelisResolver.resolverServidores(idBuscado, seBuscado, epBuscado)' in detalle
+         and 'PelisServidores.fusionar(fusionados, fusionables)' in detalle
+         and 'NavegadorExterno.abrir(this, url)' in detalle),
+        ('Brave visible en Android 11+ (<queries>)',
+         'com.brave.browser' in manifiesto and 'com.brave.browser_beta' in manifiesto
+         and '<queries>' in manifiesto),
     ]
     mal = [n for n, ok in comprobaciones if not ok]
     registrar('invariantes_v73915', not mal,

@@ -5,7 +5,7 @@ import android.os.Looper;
 import android.util.Log;
 
 import java.io.IOException;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -69,28 +69,7 @@ public class M3u8PelisResolver {
         long t0 = System.currentTimeMillis();
         Log.d(TAG, " Resolviendo m3u8 para: " + id + " se=" + se + " ep=" + ep);
 
-        // Paso 1: obtener el token de sesión desde embed.php
-        StringBuilder urlEmbedBuilder = new StringBuilder(PLAYPASTE).append("embed.php?id=").append(id);
-        if (se != null && !se.isEmpty() && ep != null && !ep.isEmpty()) {
-            urlEmbedBuilder.append("&se=").append(se).append("&ep=").append(ep);
-        }
-        String urlEmbed = urlEmbedBuilder.toString();
-        String html = PelisApi.get(urlEmbed, PLAYPASTE);
-
-        Matcher m = TOKEN.matcher(html);
-        if (!m.find()) {
-            throw new IOException("el reproductor no devolvió token de sesión");
-        }
-        String token = m.group(1);
-        Log.d(TAG, "✅ Token obtenido en " + (System.currentTimeMillis() - t0) + " ms");
-
-        // Paso 2: obtener el JSON de detalles con el stream m3u8
-        StringBuilder urlApiBuilder = new StringBuilder(PLAYPASTE).append("api/details.php?id=").append(token);
-        if (se != null && !se.isEmpty() && ep != null && !ep.isEmpty()) {
-            urlApiBuilder.append("&se=").append(se).append("&ep=").append(ep);
-        }
-        String urlApi = urlApiBuilder.toString();
-        String json = PelisApi.get(urlApi, urlEmbed);
+        String json = descargarDetailsJson(id, se, ep);
 
         // Extraer el m3u8 del JSON
         String m3u8Url = extraerM3u8DelJson(json);
@@ -123,6 +102,52 @@ public class M3u8PelisResolver {
         Log.d(TAG, "⏱️  Tiempo total: " + (System.currentTimeMillis() - t0) + " ms");
 
         return resultado;
+    }
+
+    /**
+     * Los DOS pasos comunes (token + details.php) que comparten
+     * {@link #resolveM3u8} y {@link #resolverServidores}: devuelve el JSON
+     * crudo de details.php para que cada uno saque lo suyo (m3u8 o embeds).
+     */
+    private static String descargarDetailsJson(String id, String se, String ep) throws IOException {
+        long t0 = System.currentTimeMillis();
+        // Paso 1: obtener el token de sesión desde embed.php
+        StringBuilder urlEmbedBuilder = new StringBuilder(PLAYPASTE).append("embed.php?id=").append(id);
+        if (se != null && !se.isEmpty() && ep != null && !ep.isEmpty()) {
+            urlEmbedBuilder.append("&se=").append(se).append("&ep=").append(ep);
+        }
+        String urlEmbed = urlEmbedBuilder.toString();
+        String html = PelisApi.get(urlEmbed, PLAYPASTE);
+
+        Matcher m = TOKEN.matcher(html);
+        if (!m.find()) {
+            throw new IOException("el reproductor no devolvió token de sesión");
+        }
+        String token = m.group(1);
+        Log.d(TAG, "✅ Token obtenido en " + (System.currentTimeMillis() - t0) + " ms");
+
+        // Paso 2: obtener el JSON de detalles con el stream m3u8 y los embeds
+        StringBuilder urlApiBuilder = new StringBuilder(PLAYPASTE).append("api/details.php?id=").append(token);
+        if (se != null && !se.isEmpty() && ep != null && !ep.isEmpty()) {
+            urlApiBuilder.append("&se=").append(se).append("&ep=").append(ep);
+        }
+        return PelisApi.get(urlApiBuilder.toString(), urlEmbed);
+    }
+
+    /**
+     * Los servidores que el sitio declara para este título en el objeto
+     * {@code "embeds"} del JSON (los 4: p. ej. alt=vimeus Latino, alt1=embed69,
+     * alt3=vsembed…). Nombre del sitio (alt/alt1/…) -&gt; URL del embed, en el
+     * orden que vienen. Vacío si la API trae un m3u8 directo y ningún embed.
+     */
+    public static LinkedHashMap<String, String> resolverServidores(String id, String se, String ep)
+            throws IOException {
+        if (id == null || id.trim().isEmpty()) {
+            throw new IOException("falta el identificador de la película");
+        }
+        LinkedHashMap<String, String> embeds = extraerEmbedsDelJson(descargarDetailsJson(id, se, ep));
+        Log.d(TAG, "Servidores del título (" + embeds.size() + "): " + embeds.keySet());
+        return embeds;
     }
 
     private static String extraerM3u8DelJson(String json) {
@@ -173,31 +198,42 @@ public class M3u8PelisResolver {
     }
 
     /**
-     * Devuelve la URL del mejor embed disponible dentro del objeto "embeds"
-     * del JSON.
-     *
-     * Prioridad:
-     *   1) Reproductor en ESPAÑOL: cualquier URL con "ds_lang=es" o que
-     *      apunte a vsembed (es el player real del sitio en español).
-     *   2) Si no hay español, respetar el orden de preferencia del sitio.
-     *   3) Cualquier otro servidor que el sitio agregue en el futuro.
-     *
-     * Se parsea a mano para no depender de regex con comillas.
+     * El objeto "embeds" completo del JSON: nombre del sitio -> URL, en el
+     * orden en que vienen (alt, alt1, alt2, alt3…). Parser a mano, puro, para
+     * probarlo en JVM. Desescapa \/ y &amp; de las URLs.
      */
-    private static String extraerEmbedDelJson(String json) {
+    static LinkedHashMap<String, String> extraerEmbedsDelJson(String json) {
+        LinkedHashMap<String, String> embeds = new LinkedHashMap<>();
+        if (json == null) return embeds;
         int i = json.indexOf("\"embeds\"");
-        if (i < 0) return "";
+        if (i < 0) return embeds;
 
         int llave = json.indexOf('{', i);
-        if (llave < 0) return "";
+        if (llave < 0) return embeds;
 
-        int fin = json.indexOf('}', llave);
+        // Cierre del objeto respetando strings (las URLs no traen llaves,
+        // pero un valor raro no debe cortar el objeto a la mitad).
+        int fin = -1;
+        int depth = 0;
+        boolean enCadena = false, escapado = false;
+        for (int j = llave; j < json.length(); j++) {
+            char c = json.charAt(j);
+            if (enCadena) {
+                if (escapado) escapado = false;
+                else if (c == '\\') escapado = true;
+                else if (c == '"') enCadena = false;
+                continue;
+            }
+            if (c == '"') enCadena = true;
+            else if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) { fin = j; break; }
+            }
+        }
         if (fin < 0) fin = json.length();
 
         String cuerpo = json.substring(llave + 1, fin);
-
-        // Nombre -> URL, para poder reordenar según el orden de preferencia.
-        Map<String, String> embeds = new HashMap<>();
         int pos = 0;
         while (pos < cuerpo.length()) {
             int comillaClave = cuerpo.indexOf('"', pos);
@@ -212,11 +248,32 @@ public class M3u8PelisResolver {
             if (comillaValor < 0) break;
             int finValor = cuerpo.indexOf('"', comillaValor + 1);
             if (finValor < 0) break;
-            String url = cuerpo.substring(comillaValor + 1, finValor);
+            String url = cuerpo.substring(comillaValor + 1, finValor)
+                    .replace("\\/", "/")
+                    .replace("\\u0026", "&")
+                    .replace("&amp;", "&")
+                    .trim();
 
-            if (!nombre.isEmpty() && !url.isEmpty()) embeds.put(nombre, url);
+            if (!nombre.isEmpty() && url.startsWith("http")) {
+                embeds.put(nombre, url);
+            }
             pos = finValor + 1;
         }
+        return embeds;
+    }
+
+    /**
+     * Devuelve la URL del mejor embed disponible dentro del objeto "embeds"
+     * del JSON.
+     *
+     * Prioridad:
+     *   1) Reproductor en ESPAÑOL: cualquier URL con "ds_lang=es" o que
+     *      apunte a vsembed (es el player real del sitio en español).
+     *   2) Si no hay español, respetar el orden de preferencia del sitio.
+     *   3) Cualquier otro servidor que el sitio agregue en el futuro.
+     */
+    private static String extraerEmbedDelJson(String json) {
+        LinkedHashMap<String, String> embeds = extraerEmbedsDelJson(json);
 
         // 1) Preferir SIEMPRE el reproductor en español.
         //    "ds_lang=es" es la marca explícita de idioma español (vsembed.ru).

@@ -35,15 +35,21 @@ import java.util.concurrent.TimeUnit;
  * Detalle de una película o serie, con acceso a la reproducción.
  *
  * Flujo de reproducción:
- *   1) La lista de servidores se construye con los ids que el catálogo ya trae
+ *   1) La lista inmediata se construye con los ids que el catálogo ya trae
  *      (PelisItem.playId): embed69 para películas, y vidsrc para películas y
- *      episodios. No se le pide nada a ningún sitio (PelisServidores).
+ *      episodios (PelisServidores). Una película tiene 4 servidores: esos
+ *      dos más los que el propio sitio declara en su player (vimeus Latino
+ *      y vsembed), que se consultan SOLO si los primeros no resuelven.
  *   2) Cada embed va a su resolver: Embed69Resolver (PoW + AES-CBC, da el .m3u8
  *      directamente) o PelisStreamResolver, que hace extracción profunda de
  *      iframes (OkHttp recursivo + WebView interna) para localizar el .m3u8.
  *   3) Si la extracción falla, se abre el reproductor nativo en modo WebView
  *      cargando el propio embed como "url_iframe_inicial", de forma que el
  *      usuario vea el player real en pantalla completa.
+ *   4) Si ningún servidor resuelve a stream, se muestran TODOS los
+ *      servidores (los 4 en películas) para reproducir dentro de la app o
+ *      abrir el embed en el navegador, mejor en Brave si está instalado
+ *      (NavegadorExterno).
  */
 public class PelisDetailActivity extends AppCompatActivity {
 
@@ -65,6 +71,15 @@ public class PelisDetailActivity extends AppCompatActivity {
      * pisar la película nueva.
      */
     private int idCadena = 0;
+    /**
+     * Servidores y temporada/episodio de la cadena en curso, para poder
+     * fusionar sobre la MISMA lista los embeds que el sitio declara (los
+     * otros dos servidores de una película) cuando los primeros fallan.
+     */
+    private PelisServidores.Servidores servidoresEnCurso;
+    private String temporadaEnCurso, episodioEnCurso;
+    /** El sitio se consulta una sola vez por cadena (evita bucles). */
+    private boolean servidoresDelSitioConsultados = false;
     private ProgressBar progress;
     private LinearLayout contenedorEpisodios;
     private Spinner spinnerTemporadas;
@@ -239,6 +254,10 @@ public class PelisDetailActivity extends AppCompatActivity {
         // está disponible al instante.
         final PelisServidores.Servidores servidores =
                 PelisServidores.servidoresDe(item, se, numeroEp);
+        servidoresEnCurso = servidores;
+        temporadaEnCurso = se;
+        episodioEnCurso = numeroEp;
+        servidoresDelSitioConsultados = false;
         btnReproducir.setEnabled(true);
         if (!servidores.hayServidores()) {
             txtEstado.setText("Este título no tiene identificadores para los reproductores.");
@@ -298,6 +317,16 @@ public class PelisDetailActivity extends AppCompatActivity {
         }
         if (idx >= orden.size()) {
             btnReproducir.setEnabled(true);
+            // Ningún servidor de la lista inmediata resolvió. Una película
+            // tiene 4 servidores: faltan los que el sitio declara en su
+            // player (vimeus Latino, vsembed…), así que se le pregunta UNA
+            // vez, se prueban los nuevos y, si tampoco van, el diálogo
+            // enseña los 4 (para la app o para el navegador/Brave).
+            if (!servidoresDelSitioConsultados && item != null
+                    && item.playId != null && !item.playId.trim().isEmpty()) {
+                consultarServidoresDelSitio(nombres, urls, etiquetas, miCadena);
+                return;
+            }
             txtEstado.setText("Ningún servidor respondió. Elige uno:");
             mostrarDialogoServidores(nombres, urls, etiquetas);
             return;
@@ -362,15 +391,133 @@ public class PelisDetailActivity extends AppCompatActivity {
         });
     }
 
+    /**
+     * Pregunta al sitio qué servidores declara para este título (PlayPaste:
+     * token + details.php, los 4 embeds) y los fusiona con la lista actual
+     * SIN duplicar. Los servidores nuevos se prueban igual que los demás;
+     * si la consulta falla o no trae nada nuevo, se muestra el diálogo con
+     * los que ya había. Corre en un hilo aparte (no en
+     * {@code executorService}) para no bloquear la resolución posterior.
+     */
+    private void consultarServidoresDelSitio(final List<String> nombres, final List<String> urls,
+                                             final List<String> etiquetas, final int miCadena) {
+        servidoresDelSitioConsultados = true;
+        btnReproducir.setEnabled(false);
+        txtEstado.setText("Ningún servidor respondió. Buscando los servidores del sitio…");
+        final String idBuscado = item.playId.trim();
+        final String seBuscado = temporadaEnCurso;
+        final String epBuscado = episodioEnCurso;
+        new Thread(() -> {
+            LinkedHashMap<String, String> delSitio = new LinkedHashMap<>();
+            try {
+                delSitio = M3u8PelisResolver.resolverServidores(idBuscado, seBuscado, epBuscado);
+            } catch (Throwable t) {
+                Log.w(TAG, "El sitio no devolvió servidores: " + t.getMessage());
+            }
+            final LinkedHashMap<String, String> fusionables = delSitio;
+            runOnUiThread(() -> {
+                if (isFinishing()) return;
+                if (miCadena != idCadena) {
+                    Log.d(TAG, "Consulta al sitio descartada: cadena " + miCadena + " caducada");
+                    return;
+                }
+                btnReproducir.setEnabled(true);
+                PelisServidores.Servidores fusionados = servidoresEnCurso != null
+                        && servidoresEnCurso.opciones.size() == nombres.size()
+                        ? servidoresEnCurso
+                        : reconstruirServidores(nombres, urls);
+                int antes = fusionados.opciones.size();
+                PelisServidores.fusionar(fusionados, fusionables);
+                if (fusionados.opciones.size() <= antes) {
+                    // El sitio no aportó ningún servidor nuevo: diálogo con los de siempre.
+                    txtEstado.setText("Ningún servidor respondió. Elige uno:");
+                    mostrarDialogoServidores(nombres, urls, etiquetas);
+                    return;
+                }
+                servidoresEnCurso = fusionados;
+                final List<String> nombres2 = new ArrayList<>(fusionados.opciones.keySet());
+                final List<String> urls2 = new ArrayList<>(fusionados.opciones.values());
+                final List<String> etiquetas2 = new ArrayList<>();
+                for (String n : nombres2) etiquetas2.add(PelisServidores.etiqueta(n));
+                // Solo se prueban los servidores NUEVOS (los ya probados no se repiten).
+                final List<Integer> nuevos = new ArrayList<>();
+                for (int i = antes; i < nombres2.size(); i++) nuevos.add(i);
+                txtEstado.setText(fusionados.opciones.size() + " servidor(es) disponible(s)");
+                Log.d(TAG, "Servidores del sitio sumados (" + fusionados.opciones.size()
+                        + " en total); probando los nuevos: " + nombres2.subList(antes, nombres2.size()));
+                // Presupuesto nuevo para la fase nueva: los 60 s anteriores ya se gastaron.
+                inicioCadena = System.currentTimeMillis();
+                probarServidor(nombres2, urls2, etiquetas2, nuevos, 0, miCadena);
+            });
+        }, "servidores-del-sitio").start();
+    }
+
+    /** Reconstruye un {@link PelisServidores.Servidores} desde las listas de la cadena. */
+    private static PelisServidores.Servidores reconstruirServidores(List<String> nombres,
+                                                                    List<String> urls) {
+        PelisServidores.Servidores s = new PelisServidores.Servidores();
+        for (int i = 0; i < nombres.size() && i < urls.size(); i++) {
+            s.opciones.put(nombres.get(i), urls.get(i));
+            s.idiomas.put(nombres.get(i), PelisServidores.idiomaDeUrl(urls.get(i)));
+        }
+        return s;
+    }
+
+    /**
+     * Diálogo de rescate: ningún servidor resolvió a stream dentro de la
+     * app, así que se enseñan TODOS (en películas, los 4) para elegir uno.
+     * Al tocar un servidor se ofrece reproducirlo en la app o abrir su
+     * embed en el navegador — mejor en Brave si está instalado; si no, en
+     * el navegador predeterminado a través del selector del sistema.
+     */
     private void mostrarDialogoServidores(final List<String> nombres, final List<String> urls,
                                           final List<String> etiquetas) {
         String[] items = new String[nombres.size()];
         for (int i = 0; i < nombres.size(); i++) items[i] = etiquetas.get(i);
+        final String paqueteBrave = NavegadorExterno.paqueteBrave(this);
+        final String textoNavegador = NavegadorExterno.textoAbrirEn(paqueteBrave);
         new AlertDialog.Builder(this)
                 .setTitle("Elige un servidor")
-                .setItems(items, (d, which) -> resolverYReproducir(urls.get(which)))
+                .setMessage("Ninguno se resolvió dentro de la app. Puedes reproducirlo "
+                        + "aquí o abrirlo en el navegador"
+                        + (paqueteBrave != null ? " (mejor en Brave)" : "") + ".")
+                .setItems(items, (d, which) -> mostrarOpcionesDeServidor(
+                        nombres.get(which), urls.get(which), etiquetas.get(which), textoNavegador))
                 .setNegativeButton("Cancelar", null)
                 .show();
+    }
+
+    /** Segundo paso del diálogo: dentro de la app o en el navegador/Brave. */
+    private void mostrarOpcionesDeServidor(final String nombre, final String url,
+                                           final String etiqueta, final String textoNavegador) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(etiqueta);
+        if (prioridad(nombre, url) == 3) {
+            builder.setMessage("⚠️ Este servidor solo tiene copias en inglés.");
+        }
+        builder.setItems(new String[]{
+                        "Reproducir en la app",
+                        textoNavegador},
+                (d, which) -> {
+                    if (which == 0) {
+                        resolverYReproducir(url);
+                    } else {
+                        abrirEnNavegadorExterno(url);
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    /** Abre el embed del servidor en Brave (si está) o en el navegador del sistema. */
+    private void abrirEnNavegadorExterno(String url) {
+        if (NavegadorExterno.abrir(this, url)) {
+            txtEstado.setText("Abriendo servidor en el navegador…");
+        } else {
+            Toast.makeText(this, "No hay un navegador para abrir este servidor",
+                    Toast.LENGTH_LONG).show();
+            txtEstado.setText("Elige un servidor:");
+        }
     }
 
     /** Cada URL va al resolver que le corresponde. */

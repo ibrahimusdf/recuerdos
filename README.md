@@ -12,11 +12,11 @@ Este repositorio se creó a partir del ZIP
 
 | Ruta | Contenido |
 |---|---|
-| `app/src/main/java/dza/fut/paipo/` | 73 clases Java de la app |
+| `app/src/main/java/dza/fut/paipo/` | 71 clases Java de la app |
 | `app/src/main/assets/catalogo/` | 272 JSON: `indice.json` + 271 categorías (15 299 canales de semilla) |
 | `app/src/main/assets/drama_auto.js` | captador/resolvedor DramaLive inyectado en el WebView |
 | `app/src/main/res/` | layouts, drawables, valores, XML del manifest |
-| `app/src/test/java/` | 87 clases de tests JUnit (714 casos) |
+| `app/src/test/java/` | 89 clases de tests JUnit (744 casos) |
 | `tests_python/` | suite Python sin dependencias (contratos del asset + criptografía) |
 | `tools/` | utilidades Python/Node: AES puro, DramaLink, puentes, verificador de streams |
 | `docs/` | bitácoras de cambios v7.38.x/v7.39.x y repros ejecutables `.mjs` |
@@ -72,6 +72,15 @@ Ver `docs/ANALISIS-Y-MEJORAS-v7.39.15.md`. Resumen:
   revienta al importar si falta el fichero TS de la máquina del autor.
 - CI nueva (`.github/workflows/verificar.yml`) que corre la batería offline en cada
   push.
+- **Resolver de películas** (`docs/RESOLVER-PELICULAS-ARREGLO.md`): filtro de falsos
+  por segmento delimitado, desescapado `\ /` y desempaquetado del player, puente
+  WASM sin exigir `master.m3u8`, puertos conservados y límite de 35 s sin reintento
+  tras timeout.
+- **4 servidores y rescate en Brave** (`docs/CUATRO-SERVIDORES-Y-BRAVE.md`): si los
+  servidores inmediatos (embed69/vidsrc) no resuelven, se consultan los embeds que
+  el sitio declara (vimeus Latino, vsembed…), se suman sin duplicar, se prueban, y
+  si tampoco van el diálogo los muestra para reproducir en la app o abrirlos en
+  Brave (o en el navegador predeterminado).
 
 ## Riesgo conocido (documentado, no cambiado)
 

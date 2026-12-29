@@ -16,6 +16,18 @@
     <!-- Permiso para instalar APKs (actualizaciones in‑app) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Visibilidad de paquetes (Android 11+): sin esto, detectar Brave
+         instalado puede dar falso negativo y el menú caería al navegador
+         predeterminado en vez de ofrecer Brave. -->
+    <queries>
+        <package android:name="com.brave.browser" />
+        <package android:name="com.brave.browser_beta" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
